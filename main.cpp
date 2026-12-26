@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <iostream>
 #include <netinet/in.h>
@@ -10,188 +11,407 @@
 #include <unistd.h>
 #include <unordered_map>
 
-using namespace std;
+// Server configuration
+constexpr std::uint16_t SERVER_PORT = 3000;
+constexpr int LISTEN_BACKLOG = 10;
+constexpr std::size_t BUFFER_SIZE = 1024;
 
-int main() {
-  // 1. Create socket
-  cout << "Creating socket..." << endl;
-  int server_fd =
-      socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+using HttpHeaders = std::unordered_map<std::string, std::string>;
 
-  if (server_fd < 0) {
-    perror("socket creation failed");
-    return -1;
-  }
+// Creates, configures, binds, and starts listening on the server socket.
+int create_server_socket(const std::string& ip_address,
+                         std::uint16_t port,
+                         int backlog) {
+    std::cout << "Creating socket..." << std::endl;
 
-  // 2. Configure server address
-  sockaddr_in server_address{};
-  server_address.sin_family = AF_INET;
-  server_address.sin_port = htons(3000);
+    // Create an IPv4 TCP socket.
+    int server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
-  int ip_conversion_result =
-      inet_pton(AF_INET, "127.0.0.1", &server_address.sin_addr);
-  if (ip_conversion_result == 0) {
-    cout << "Invalid IP address. Stopping the server..." << endl;
-    close(server_fd);
-    return -1;
-  } else if (ip_conversion_result < 0) {
-    perror("inet_pton");
-    cout << "Stopping the server..." << endl;
-    close(server_fd);
-    return -1;
-  }
-
-  // 3. Bind socket
-  int bind_result =
-      bind(server_fd, reinterpret_cast<const sockaddr *>(&server_address),
-           sizeof(server_address));
-
-  if (bind_result == -1) {
-    perror("bind");
-    cout << "Closing server..." << endl;
-    close(server_fd);
-    return -1;
-  }
-
-  cout << "Socket bound to: "
-       << inet_ntoa(server_address.sin_addr) << ":"
-       << ntohs(server_address.sin_port) << endl;
-
-  // 4. Start listening
-  int listen_result = listen(server_fd, 1);
-
-  if (listen_result == -1) {
-    perror("listen");
-    close(server_fd);
-    return -1;
-  }
-
-  cout << "Server listening on: " << inet_ntoa(server_address.sin_addr)
-       << ":" << ntohs(server_address.sin_port) << endl;
-
-  // 5. Accept client
-  sockaddr_in client_address{};
-  socklen_t client_address_length = sizeof(client_address);
-
-  while(true){
-    int client_fd = accept(server_fd, reinterpret_cast<sockaddr *>(&client_address), &client_address_length);
-
-    if (client_fd == -1) {
-      perror("accept");
-      close(server_fd);
-      return -1;
+    if (server_fd < 0) {
+        perror("socket");
+        return -1;
     }
 
-    cout << "Client connected\n"
-        << "  IP:   " << inet_ntoa(client_address.sin_addr) << "\n"
-        << "  Port: " << ntohs(client_address.sin_port) << endl;
+    // Configure the server's IPv4 address and port.
+    sockaddr_in server_address{};
+    server_address.sin_family = AF_INET;
+    server_address.sin_port = htons(port);
 
-    // 6. Receive HTTP request
-    char buffer[1025];
-    ssize_t receive_result = 1;
+    // Convert the human-readable IP address into network format.
+    int ip_conversion_result =
+        inet_pton(AF_INET, ip_address.c_str(), &server_address.sin_addr);
 
-    string data;
+    if (ip_conversion_result != 1) {
+        if (ip_conversion_result == 0) {
+            std::cerr << "Invalid IP address: " << ip_address << std::endl;
+        } else {
+            perror("inet_pton");
+        }
+
+        close(server_fd);
+        return -1;
+    }
+
+    // Associate the socket with the configured IP address and port.
+    int bind_result =
+        bind(server_fd,
+             reinterpret_cast<const sockaddr*>(&server_address),
+             sizeof(server_address));
+
+    if (bind_result == -1) {
+        perror("bind");
+        close(server_fd);
+        return -1;
+    }
+
+    std::cout << "Socket bound to: "
+              << ip_address << ":" << port << std::endl;
+
+    // Mark the socket as passive so it can accept incoming connections.
+    int listen_result = listen(server_fd, backlog);
+
+    if (listen_result == -1) {
+        perror("listen");
+        close(server_fd);
+        return -1;
+    }
+
+    std::cout << "Server listening on: "
+              << ip_address << ":" << port << std::endl;
+
+    return server_fd;
+}
+
+// Accepts an incoming client connection and retrieves its address.
+int accept_client(int server_fd) {
+    sockaddr_in client_address{};
+    socklen_t client_address_length = sizeof(client_address);
+
+    int client_fd =
+        accept(server_fd,
+               reinterpret_cast<sockaddr*>(&client_address),
+               &client_address_length);
+
+    if (client_fd == -1) {
+        perror("accept");
+        return -1;
+    }
+
+    // Convert the client's IP address into a readable string.
+    char client_ip[INET_ADDRSTRLEN]{};
+
+    if (inet_ntop(AF_INET, &client_address.sin_addr,
+                  client_ip, sizeof(client_ip)) != nullptr) {
+        std::cout << "Client connected\n"
+                  << "  IP:   " << client_ip << "\n"
+                  << "  Port: " << ntohs(client_address.sin_port)
+                  << std::endl;
+    }
+
+    return client_fd;
+}
+
+// Receives incoming bytes and accumulates them into the request string.
+// Currently, this reads until the HTTP header terminator is received.
+bool receive_request(int client_fd, std::string& data) {
+    char buffer[BUFFER_SIZE];
 
     int counter = 0;
 
-    while (receive_result > 0) {
-      receive_result = recv(client_fd, buffer, 1024, 0);
+    while (true) {
+        ssize_t receive_result =
+            recv(client_fd, buffer, sizeof(buffer), 0);
 
-      if (receive_result == 0) {
-        cout << "Client closed the connection." << endl;
-        break;
-      } else if (receive_result < 0) {
-        perror("recv");
-        close(client_fd);
-        break;
-      } else {
-        counter++;
-        buffer[receive_result] = '\0';
-        data.append(buffer, receive_result);
-
-        if (data.find("\r\n\r\n") != string::npos) {
-          break;
+        if (receive_result == 0) {
+            std::cout << "Client closed the connection." << std::endl;
+            return false;
         }
-        cout << "Received chunk " << counter << ":\n" << buffer << endl;
-      }
+
+        if (receive_result < 0) {
+            perror("recv");
+            return false;
+        }
+
+        // Append exactly the number of bytes received.
+        // recv() does not automatically append a null terminator.
+        data.append(buffer, static_cast<std::size_t>(receive_result));
+
+        counter++;
+
+        std::cout << "Received chunk " << counter << ":\n"
+                  << std::string(buffer,
+                                 static_cast<std::size_t>(receive_result))
+                  << std::endl;
+
+        // The header terminator indicates that all request headers arrived.
+        if (data.find("\r\n\r\n") != std::string::npos) {
+            return true;
+        }
+    }
+}
+
+// Extracts and validates the HTTP request line.
+// Populates the method, path, and HTTP version.
+bool parse_request_line(const std::string& data,
+                        std::string& method,
+                        std::string& path,
+                        std::string& version) {
+    // Locate the end of the first HTTP line.
+    std::size_t line_end = data.find("\r\n");
+
+    if (line_end == std::string::npos) {
+        return false;
     }
 
-    // 7. Parse HTTP request
-    string http_request;
+    // Extract only the request line.
+    std::string http_request = data.substr(0, line_end);
 
-    istringstream iss(data);
-    string method, path, version;
-    getline(iss, http_request);
-    istringstream request_line_stream(http_request);
+    std::istringstream request_line_stream(http_request);
 
-    request_line_stream >> method >> path >> version;
-    string header;
-    unordered_map<string, string> headers;
-    while (getline(iss, header)) {
-      if (header == "\r" || header.empty()) {
-        cout << "End of headers." << endl;
-        break;
-      }
-      string key, value;
-      istringstream header_stream(header);
-
-      getline(header_stream, key, ':');
-      getline(header_stream, value);
-
-      // Remove leading whitespace
-      size_t start = value.find_first_not_of(" \t");
-      if (start != string::npos) {
-        value = value.substr(start);
-      }
-
-      // Remove trailing \r
-      if (!value.empty() && value.back() == '\r') {
-        value.pop_back();
-      }
-
-      transform(key.begin(), key.end(), key.begin(),
-                [](unsigned char c) { return tolower(c); });
-      headers[key] = value;
-      cout << "Header: " << key << ": " << headers[key] << endl;
+    // Extract the three required request-line fields.
+    if (!(request_line_stream >> method >> path >> version)) {
+        return false;
     }
 
-    string body, status;
+    // Reject unexpected additional tokens.
+    std::string extra;
 
-    // 8. Route request
-    cout << "Path: " << path << endl;
-    if (!path.empty() && path == "/api/version") {
-      status = "200 ok";
-      body = "Version: 3.5.2 Stable";
-    } else if (!path.empty() && path == "/") {
-      status = "200 ok";
-      body = "Welcome to the server";
+    if (request_line_stream >> extra) {
+        return false;
+    }
+
+    return true;
+}
+
+// Parses HTTP headers and stores them in a case-normalized map.
+bool parse_headers(const std::string& data, HttpHeaders& headers) {
+    // Find the beginning and end of the header section.
+    std::size_t line_end = data.find("\r\n");
+    std::size_t header_end = data.find("\r\n\r\n");
+
+    if (line_end == std::string::npos ||
+        header_end == std::string::npos) {
+        return false;
+    }
+
+    // Skip the request line and extract the remaining header section.
+    std::size_t header_start = line_end + 2;
+
+    std::string header_data =
+        data.substr(header_start, header_end - header_start);
+
+    std::istringstream iss(header_data);
+
+    std::string header;
+
+    while (std::getline(iss, header)) {
+        // Remove the trailing carriage return left by getline().
+        if (!header.empty() && header.back() == '\r') {
+            header.pop_back();
+        }
+
+        // Ignore empty lines.
+        if (header.empty()) {
+            continue;
+        }
+
+        // Separate the header name and value using the first colon.
+        std::size_t colon_position = header.find(':');
+
+        if (colon_position == std::string::npos ||
+            colon_position == 0) {
+            return false;
+        }
+
+        std::string key = header.substr(0, colon_position);
+        std::string value = header.substr(colon_position + 1);
+
+        // Remove leading whitespace from the header value.
+        std::size_t start = value.find_first_not_of(" \t");
+
+        if (start != std::string::npos) {
+            value = value.substr(start);
+        } else {
+            value.clear();
+        }
+
+        // Normalize header names because HTTP headers are case-insensitive.
+        std::transform(
+            key.begin(), key.end(), key.begin(),
+            [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            }
+        );
+
+        // Store the parsed header.
+        headers[key] = value;
+
+        std::cout << "Header: " << key << ": "
+                  << headers[key] << std::endl;
+    }
+
+    return true;
+}
+
+// Determines the response status and body based on the requested route.
+void handle_request(const std::string& path,
+                    std::string& status,
+                    std::string& body) {
+    std::cout << "Path: " << path << std::endl;
+
+    if (path == "/api/version") {
+        status = "200 OK";
+        body = "Version: 3.5.2 Stable";
+    } else if (path == "/") {
+        status = "200 OK";
+        body = "Welcome to the server";
     } else {
-      status = "404 Not found";
-      body = "404 Not found";
+        status = "404 Not Found";
+        body = "404 Not Found";
     }
-    cout << "sent: " << body << endl; 
+}
 
-    //response template
-      string response = 
-          "HTTP/1.1 " + status + "\r\n"
-          "Content-Type: text/plain\r\n"
-          "Content-Length: " + to_string(body.size()) + "\r\n"
-          "Connection: close\r\n\r\n" + body;
-      
-    // send response
-    int sent_bytes=0;
-    while (sent_bytes != response.size())
-    {
-      int send_result = send(client_fd, response.data()+sent_bytes, response.size() - sent_bytes, 0);
-      if(send_result == -1){
-        perror("Error sending message");
-        break;
-      }
-      
-      cout << "sent Bytes: " << send_result << endl;
-      sent_bytes += send_result;
+// Constructs a complete HTTP response using the supplied status and body.
+std::string build_response(const std::string& status,
+                           const std::string& body) {
+    return
+        "HTTP/1.1 " + status + "\r\n"
+        "Content-Type: text/plain\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "Connection: close\r\n\r\n" +
+        body;
+}
+
+// Sends the complete response, handling cases where send() writes
+// fewer bytes than requested.
+bool send_response(int client_fd, const std::string& response) {
+    std::size_t sent_bytes = 0;
+
+    while (sent_bytes < response.size()) {
+        ssize_t send_result =
+            send(client_fd,
+                 response.data() + sent_bytes,
+                 response.size() - sent_bytes,
+                 0);
+
+        if (send_result < 0) {
+            perror("send");
+            return false;
+        }
+
+        if (send_result == 0) {
+            std::cerr << "Connection closed while sending response."
+                      << std::endl;
+            return false;
+        }
+
+        sent_bytes += static_cast<std::size_t>(send_result);
+
+        std::cout << "Sent bytes: " << send_result << std::endl;
     }
 
-    cout << "\nComplete response sent:\n" << response << endl;
-  }
+    return true;
+}
+
+// Handles the complete lifecycle of one client connection.
+void handle_client(int client_fd) {
+    std::string data;
+
+    // Receive the incoming HTTP request.
+    if (!receive_request(client_fd, data)) {
+        close(client_fd);
+        return;
+    }
+
+    // Extract the request line.
+    std::string method;
+    std::string path;
+    std::string version;
+
+    if (!parse_request_line(data, method, path, version)) {
+        std::string response =
+            build_response("400 Bad Request", "Invalid request line");
+
+        send_response(client_fd, response);
+        close(client_fd);
+        return;
+    }
+
+    // Currently, only GET requests are supported.
+    if (method != "GET") {
+        std::string response =
+            build_response("405 Method Not Allowed",
+                           "Method not supported");
+
+        send_response(client_fd, response);
+        close(client_fd);
+        return;
+    }
+
+    // Validate the supported HTTP versions.
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        std::string response =
+            build_response("505 HTTP Version Not Supported",
+                           "HTTP version not supported");
+
+        send_response(client_fd, response);
+        close(client_fd);
+        return;
+    }
+
+    // Parse all request headers.
+    HttpHeaders headers;
+
+    if (!parse_headers(data, headers)) {
+        std::string response =
+            build_response("400 Bad Request", "Invalid headers");
+
+        send_response(client_fd, response);
+        close(client_fd);
+        return;
+    }
+
+    // Determine the appropriate response for the requested route.
+    std::string status;
+    std::string body;
+
+    handle_request(path, status, body);
+
+    std::cout << "Response body: " << body << std::endl;
+
+    // Build and send the HTTP response.
+    std::string response = build_response(status, body);
+
+    send_response(client_fd, response);
+
+    // Close the client connection after responding.
+    close(client_fd);
+}
+
+// Entry point: initializes the server and continuously accepts clients.
+int main() {
+    // Create and start the listening socket.
+    int server_fd =
+        create_server_socket("127.0.0.1", SERVER_PORT, LISTEN_BACKLOG);
+
+    if (server_fd == -1) {
+        return 1;
+    }
+
+    // Sequentially accept and handle incoming client connections.
+    while (true) {
+        int client_fd = accept_client(server_fd);
+
+        if (client_fd == -1) {
+            continue;
+        }
+
+        handle_client(client_fd);
+    }
+
+    // The server currently runs indefinitely, but close the listening
+    // socket if the loop is eventually changed to terminate.
+    close(server_fd);
+
+    return 0;
 }
