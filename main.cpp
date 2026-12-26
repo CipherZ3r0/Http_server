@@ -73,125 +73,125 @@ int main() {
   sockaddr_in client_address{};
   socklen_t client_address_length = sizeof(client_address);
 
-  int client_fd =
-      accept(server_fd, reinterpret_cast<sockaddr *>(&client_address),
-             &client_address_length);
+  while(true){
+    int client_fd = accept(server_fd, reinterpret_cast<sockaddr *>(&client_address), &client_address_length);
 
-  if (client_fd == -1) {
-    perror("accept");
-    close(server_fd);
-    return -1;
-  }
+    if (client_fd == -1) {
+      perror("accept");
+      close(server_fd);
+      return -1;
+    }
 
-  cout << "Client connected\n"
-       << "  IP:   " << inet_ntoa(client_address.sin_addr) << "\n"
-       << "  Port: " << ntohs(client_address.sin_port) << endl;
+    cout << "Client connected\n"
+        << "  IP:   " << inet_ntoa(client_address.sin_addr) << "\n"
+        << "  Port: " << ntohs(client_address.sin_port) << endl;
 
-  // 6. Receive HTTP request
-  char buffer[1025];
-  ssize_t receive_result = 1;
+    // 6. Receive HTTP request
+    char buffer[1025];
+    ssize_t receive_result = 1;
 
-  string data;
+    string data;
 
-  int counter = 0;
+    int counter = 0;
 
-  while (receive_result > 0) {
-    receive_result = recv(client_fd, buffer, 1024, 0);
+    while (receive_result > 0) {
+      receive_result = recv(client_fd, buffer, 1024, 0);
 
-    if (receive_result == 0) {
-      cout << "Client closed the connection." << endl;
-      break;
-    } else if (receive_result < 0) {
-      perror("recv");
-      close(client_fd);
-      break;
-    } else {
-      counter++;
-      buffer[receive_result] = '\0';
-      data.append(buffer, receive_result);
+      if (receive_result == 0) {
+        cout << "Client closed the connection." << endl;
+        break;
+      } else if (receive_result < 0) {
+        perror("recv");
+        close(client_fd);
+        break;
+      } else {
+        counter++;
+        buffer[receive_result] = '\0';
+        data.append(buffer, receive_result);
 
-      if (data.find("\r\n\r\n") != string::npos) {
+        if (data.find("\r\n\r\n") != string::npos) {
+          break;
+        }
+        cout << "Received chunk " << counter << ":\n" << buffer << endl;
+      }
+    }
+
+    // 7. Parse HTTP request
+    string http_request;
+
+    istringstream iss(data);
+    string method, path, version;
+    getline(iss, http_request);
+    istringstream request_line_stream(http_request);
+
+    request_line_stream >> method >> path >> version;
+    string header;
+    unordered_map<string, string> headers;
+    while (getline(iss, header)) {
+      if (header == "\r" || header.empty()) {
+        cout << "End of headers." << endl;
         break;
       }
-      cout << "Received chunk " << counter << ":\n" << buffer << endl;
+      string key, value;
+      istringstream header_stream(header);
+
+      getline(header_stream, key, ':');
+      getline(header_stream, value);
+
+      // Remove leading whitespace
+      size_t start = value.find_first_not_of(" \t");
+      if (start != string::npos) {
+        value = value.substr(start);
+      }
+
+      // Remove trailing \r
+      if (!value.empty() && value.back() == '\r') {
+        value.pop_back();
+      }
+
+      transform(key.begin(), key.end(), key.begin(),
+                [](unsigned char c) { return tolower(c); });
+      headers[key] = value;
+      cout << "Header: " << key << ": " << headers[key] << endl;
     }
+
+    string body, status;
+
+    // 8. Route request
+    cout << "Path: " << path << endl;
+    if (!path.empty() && path == "/api/version") {
+      status = "200 ok";
+      body = "Version: 3.5.2 Stable";
+    } else if (!path.empty() && path == "/") {
+      status = "200 ok";
+      body = "Welcome to the server";
+    } else {
+      status = "404 Not found";
+      body = "404 Not found";
+    }
+    cout << "sent: " << body << endl; 
+
+    //response template
+      string response = 
+          "HTTP/1.1 " + status + "\r\n"
+          "Content-Type: text/plain\r\n"
+          "Content-Length: " + to_string(body.size()) + "\r\n"
+          "Connection: close\r\n\r\n" + body;
+      
+    // send response
+    int sent_bytes=0;
+    while (sent_bytes != response.size())
+    {
+      int send_result = send(client_fd, response.data()+sent_bytes, response.size() - sent_bytes, 0);
+      if(send_result == -1){
+        perror("Error sending message");
+        break;
+      }
+      
+      cout << "sent Bytes: " << send_result << endl;
+      sent_bytes += send_result;
+    }
+
+    cout << "\nComplete response sent:\n" << response << endl;
   }
-
-  // 7. Parse HTTP request
-  string http_request;
-
-  istringstream iss(data);
-  string method, path, version;
-  getline(iss, http_request);
-  istringstream request_line_stream(http_request);
-
-  request_line_stream >> method >> path >> version;
-  string header;
-  unordered_map<string, string> headers;
-  while (getline(iss, header)) {
-    if (header == "\r" || header.empty()) {
-      cout << "End of headers." << endl;
-      break;
-    }
-    string key, value;
-    istringstream header_stream(header);
-
-    getline(header_stream, key, ':');
-    getline(header_stream, value);
-
-    // Remove leading whitespace
-    size_t start = value.find_first_not_of(" \t");
-    if (start != string::npos) {
-      value = value.substr(start);
-    }
-
-    // Remove trailing \r
-    if (!value.empty() && value.back() == '\r') {
-      value.pop_back();
-    }
-
-    transform(key.begin(), key.end(), key.begin(),
-              [](unsigned char c) { return tolower(c); });
-    headers[key] = value;
-    cout << "Header: " << key << ": " << headers[key] << endl;
-  }
-
-  string body, status;
-
-  // 8. Route request
-  cout << "Path: " << path << endl;
-  if (!path.empty() && path == "/api/version") {
-    status = "200 ok";
-    body = "Version: 3.5.2 Stable";
-  } else if (!path.empty() && path == "/") {
-    status = "200 ok";
-    body = "Welcome to the server";
-  } else {
-    status = "404 Not found";
-    body = "404 Not found";
-  }
-  cout << "sent: " << body << endl; 
-
-  //response template
-    string response = 
-        "HTTP/1.1 " + status + "\r\n"
-        "Content-Type: text/plain\r\n"
-        "Content-Length: " + to_string(body.size()) + "\r\n"
-        "Connection: close\r\n\r\n" + body;
-    
-  // send response
-  int sent_bytes=0;
-  while (sent_bytes != response.size())
-  {
-    int send_result = send(client_fd, response.data()+sent_bytes, response.size() - sent_bytes, 0);
-    if(send_result == -1){
-      perror("Error sending message");
-      break;
-    }
-    
-    cout << "sent Bytes: " << send_result << endl;
-    sent_bytes += send_result;
-  }
-
-  cout << "\nComplete response sent:\n" << response << endl;
 }
