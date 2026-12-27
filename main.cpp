@@ -113,7 +113,7 @@ int accept_client(int server_fd) {
 
 // Receives incoming bytes and accumulates them into the request string.
 // Currently, this reads until the HTTP header terminator is received.
-bool receive_request(int client_fd, std::string& data) {
+bool receive_headers(int client_fd, std::string& data) {
     char buffer[BUFFER_SIZE];
 
     int counter = 0;
@@ -138,10 +138,9 @@ bool receive_request(int client_fd, std::string& data) {
 
         counter++;
 
-        std::cout << "Received chunk " << counter << ":\n"
-                  << std::string(buffer,
-                                 static_cast<std::size_t>(receive_result))
-                  << std::endl;
+        std::cout << "Received chunk " << counter
+                << ": " << receive_result << " bytes"
+                << std::endl;
 
         // The header terminator indicates that all request headers arrived.
         if (data.find("\r\n\r\n") != std::string::npos) {
@@ -253,21 +252,93 @@ bool parse_headers(const std::string& data, HttpHeaders& headers) {
     return true;
 }
 
+bool receive_body(int client_fd,
+                  std::string& data,
+                  std::size_t content_length,
+                  std::string& body){
+    char buffer[BUFFER_SIZE];
+
+    int counter = 0;
+
+    std::size_t header_end = data.find("\r\n\r\n");
+    if(header_end == std::string::npos){
+        return false;
+    }
+    std::size_t body_start = header_end + 4;
+
+    std::size_t body_received = data.size() - body_start;
+
+    if (body_received > content_length) {
+        return false;
+    }
+
+    std::size_t remaining_bytes = content_length - body_received;
+    
+    while (remaining_bytes > 0) {
+        std::size_t bytes_to_receive = std::min(remaining_bytes, sizeof(buffer));
+        ssize_t receive_result =
+            recv(client_fd, buffer, bytes_to_receive, 0);
+
+        if (receive_result == 0) {
+            std::cout << "Client closed the connection." << std::endl;
+            return false;
+        }
+
+        if (receive_result < 0) {
+            perror("recv");
+            return false;
+        }
+
+        remaining_bytes -= static_cast<std::size_t>(receive_result);
+
+        // Append exactly the number of bytes received.
+        // recv() does not automatically append a null terminator.
+        data.append(buffer, static_cast<std::size_t>(receive_result));
+
+        counter++;
+
+        std::cout << "Received chunk " << counter
+            << ": " << receive_result << " bytes"
+            << std::endl;
+    }
+
+    // Extract only the request body, excluding HTTP headers.
+    body = data.substr(body_start, content_length);
+    return true;
+}
+
 // Determines the response status and body based on the requested route.
-void handle_request(const std::string& path,
-                    std::string& status,
-                    std::string& body) {
+void handle_request(const std::string& method, const std::string& path, const std::string& request_body, std::string& status, std::string& response_body) {
+
+    std::cout << "Method: " << method << std::endl;
     std::cout << "Path: " << path << std::endl;
 
-    if (path == "/api/version") {
-        status = "200 OK";
-        body = "Version: 3.5.2 Stable";
-    } else if (path == "/") {
-        status = "200 OK";
-        body = "Welcome to the server";
-    } else {
-        status = "404 Not Found";
-        body = "404 Not Found";
+    if(method == "GET"){
+        if (path == "/api/version") {
+            status = "200 OK";
+            response_body = "Version: 3.5.2 Stable";
+
+        } else if (path == "/") {
+            status = "200 OK";
+            response_body = "Welcome to the server";
+
+        } else {
+            status = "404 Not Found";
+            response_body = "404 Not Found";
+        }
+    }else if (method=="POST")
+    {
+        if(path=="/api/echo"){
+            status = "200 OK";
+            response_body = request_body;
+        } else {
+            status = "404 Not Found";
+            response_body = "404 Not Found";
+        }
+    }
+    else {
+        status = "405 Method Not Allowed";
+        response_body = "Method not supported";
     }
 }
 
@@ -318,7 +389,7 @@ void handle_client(int client_fd) {
     std::string data;
 
     // Receive the incoming HTTP request.
-    if (!receive_request(client_fd, data)) {
+    if (!receive_headers(client_fd, data)) {
         close(client_fd);
         return;
     }
@@ -337,16 +408,16 @@ void handle_client(int client_fd) {
         return;
     }
 
-    // Currently, only GET requests are supported.
-    if (method != "GET") {
-        std::string response =
-            build_response("405 Method Not Allowed",
-                           "Method not supported");
+    // Currently, GET and POST requests are accepted.
+        if (method != "GET" && method != "POST") {
+            std::string response =
+                build_response("405 Method Not Allowed",
+                            "Method not supported");
 
-        send_response(client_fd, response);
-        close(client_fd);
-        return;
-    }
+            send_response(client_fd, response);
+            close(client_fd);
+            return;
+        }
 
     // Validate the supported HTTP versions.
     if (version != "HTTP/1.1" && version != "HTTP/1.0") {
@@ -371,16 +442,65 @@ void handle_client(int client_fd) {
         return;
     }
 
+    // receiving body
+    std::size_t body_length = 0;
+
+    auto it = headers.find("content-length");
+
+    if (it != headers.end()) {
+        try {
+            std::size_t parsed_chars = 0;
+
+            body_length = std::stoull(it->second, &parsed_chars);
+
+            if (it->second.empty() ||
+                it->second[0] == '-' ||
+                parsed_chars != it->second.size()) {
+
+                std::string response =
+                    build_response("400 Bad Request", "Invalid Content-Length");
+
+                send_response(client_fd, response);
+                close(client_fd);
+                return;
+            }
+
+        } catch (const std::exception&) {
+            std::string response =
+                build_response("400 Bad Request", "Invalid Content-Length");
+
+            send_response(client_fd, response);
+            close(client_fd);
+            return;
+        }
+    }
+    // check for POST without content-length
+    if (method == "POST" && it == headers.end()) {
+        std::string response =
+            build_response("400 Bad Request", "Missing Content-Length");
+
+        send_response(client_fd, response);
+        close(client_fd);
+        return;
+    }
+
+    // Receive the request body.
+    std::string request_body;
+    if (!receive_body(client_fd, data, body_length, request_body)) {
+        close(client_fd);
+        return;
+    }
+
     // Determine the appropriate response for the requested route.
     std::string status;
-    std::string body;
+    std::string response_body;
 
-    handle_request(path, status, body);
+    handle_request(method, path, request_body, status, response_body);
 
-    std::cout << "Response body: " << body << std::endl;
+    std::cout << "Response body: " << response_body << std::endl;
 
     // Build and send the HTTP response.
-    std::string response = build_response(status, body);
+    std::string response = build_response(status, response_body);
 
     send_response(client_fd, response);
 
@@ -401,6 +521,7 @@ int main() {
     // Sequentially accept and handle incoming client connections.
     while (true) {
         int client_fd = accept_client(server_fd);
+        std::cout << "===== new request ===== " << std::endl;
 
         if (client_fd == -1) {
             continue;
