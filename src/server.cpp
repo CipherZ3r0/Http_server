@@ -125,18 +125,18 @@ void handle_client(int client_fd) {
     // Extract the Content-Length header.
     std::size_t body_length = 0;
 
-    auto it = headers.find("content-length");
+    auto content_length_it = headers.find("content-length");
 
-    if (it != headers.end()) {
+    if (content_length_it != headers.end()) { // here if find doesn't find content-length in header(unordered_map) then content_length_it returns headers.end()
 
         try {
             std::size_t parsed_chars = 0;
 
-            body_length = std::stoull(it->second, &parsed_chars);
+            body_length = std::stoull(content_length_it->second, &parsed_chars);
 
-            if (it->second.empty() ||
-                it->second[0] == '-' ||
-                parsed_chars != it->second.size()) {
+            if (content_length_it->second.empty() ||
+                content_length_it->second[0] == '-' ||
+                parsed_chars != content_length_it->second.size()) {
 
                 std::string response =
                     http::build_response("400 Bad Request",
@@ -160,12 +160,21 @@ void handle_client(int client_fd) {
     }
 
     // Reject POST requests without Content-Length.
-    if (method == "POST" && it == headers.end()) {
+    if (method == "POST" && content_length_it == headers.end()) {
 
         std::string response =
             http::build_response("400 Bad Request",
                                  "Missing Content-Length");
 
+        http::send_response(client_fd, response);
+        close(client_fd);
+        return;
+    }
+
+    if(body_length > config::MAX_REQUEST_BODY_SIZE){
+        std::string response =
+            http::build_response("413 Content Too Large",
+                                 "Request body exceeds server limit of 1 MiB");
         http::send_response(client_fd, response);
         close(client_fd);
         return;
